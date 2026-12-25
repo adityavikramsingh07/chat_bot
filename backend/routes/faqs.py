@@ -1,86 +1,79 @@
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
-from pydantic import BaseModel
-from typing import List
-from sqlalchemy.orm import Session as OrmSession
-import json
 import csv
-from ..database import SessionLocal
+import io
+import json
+import os
+import secrets
+
+from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from sqlalchemy.orm import Session as Db
+
+from ..database import get_db
 from ..models import FAQ
 
-router = APIRouter()
+router = APIRouter(prefix="/faqs", tags=["faqs"])
+MAX_UPLOAD_BYTES = 1_000_000
+
+
+def require_admin(x_admin_token: str = Header(default="")):
+    """Only checked when ADMIN_TOKEN is set. Set it before putting the bot online."""
+    expected = os.getenv("ADMIN_TOKEN")
+    if expected and not secrets.compare_digest(x_admin_token.encode(), expected.encode()):
+        raise HTTPException(401, "Admin token is missing or wrong")
 
 
 class FAQIn(BaseModel):
-	question: str
-	answer: str
+    question: str = Field(min_length=1, max_length=500)
+    answer: str = Field(min_length=1, max_length=4000)
 
 
-class FAQOut(BaseModel):
-	id: int
-	question: str
-	answer: str
+class FAQOut(FAQIn):
+    id: int
 
-	class Config:
-		from_attributes = True
+    model_config = {"from_attributes": True}
 
 
-def get_db():
-	db = SessionLocal()
-	try:
-		yield db
-	finally:
-		db.close()
+@router.get("", response_model=list[FAQOut])
+def list_faqs(db: Db = Depends(get_db)):
+    return db.query(FAQ).order_by(FAQ.id.desc()).all()
 
 
-@router.get("/faqs", response_model=List[FAQOut])
-async def list_faqs(db: OrmSession = Depends(get_db)):
-	items = db.query(FAQ).order_by(FAQ.created_at.desc()).all()
-	return items
+@router.post("", response_model=FAQOut, status_code=201, dependencies=[Depends(require_admin)])
+def create_faq(faq: FAQIn, db: Db = Depends(get_db)):
+    item = FAQ(**faq.model_dump())
+    db.add(item)
+    db.commit()
+    return item
 
 
-@router.post("/faqs", response_model=FAQOut)
-async def create_faq(faq: FAQIn, db: OrmSession = Depends(get_db)):
-	item = FAQ(question=faq.question, answer=faq.answer)
-	db.add(item)
-	db.commit()
-	db.refresh(item)
-	return item
+@router.delete("/{faq_id}", status_code=204, dependencies=[Depends(require_admin)])
+def delete_faq(faq_id: int, db: Db = Depends(get_db)):
+    item = db.get(FAQ, faq_id)
+    if item is None:
+        raise HTTPException(404, "FAQ not found")
+    db.delete(item)
+    db.commit()
 
 
-@router.delete("/faqs/{faq_id}")
-async def delete_faq(faq_id: int, db: OrmSession = Depends(get_db)):
-	item = db.query(FAQ).filter(FAQ.id == faq_id).first()
-	if not item:
-		raise HTTPException(status_code=404, detail="FAQ not found")
-	db.delete(item)
-	db.commit()
-	return {"deleted": True}
+@router.post("/upload", dependencies=[Depends(require_admin)])
+def upload_faqs(file: UploadFile = File(...), db: Db = Depends(get_db)):
+    raw = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "File is larger than 1 MB")
+    name = (file.filename or "").lower()
+    try:
+        text = raw.decode("utf-8-sig")
+        if name.endswith(".json"):
+            rows = json.loads(text)
+        elif name.endswith(".csv"):
+            rows = list(csv.DictReader(io.StringIO(text)))
+        else:
+            raise HTTPException(415, "Upload a .json or .csv file")
+        items = TypeAdapter(list[FAQIn]).validate_python(rows)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValidationError):
+        raise HTTPException(422, "Each row needs a question and an answer") from None
 
-
-@router.post("/faqs/upload")
-async def upload_faqs(file: UploadFile = File(...), db: OrmSession = Depends(get_db)):
-	filename = file.filename or ""
-	content = await file.read()
-	created = 0
-	try:
-		if filename.lower().endswith(".json"):
-			data = json.loads(content.decode("utf-8"))
-			for item in data:
-				q = item.get("question")
-				a = item.get("answer")
-				if q and a:
-					db.add(FAQ(question=q, answer=a))
-		elif filename.lower().endswith(".csv"):
-			reader = csv.DictReader(content.decode("utf-8").splitlines())
-			for row in reader:
-				q = row.get("question")
-				a = row.get("answer")
-				if q and a:
-					db.add(FAQ(question=q, answer=a))
-		else:
-			raise HTTPException(status_code=400, detail="Unsupported file type. Use JSON or CSV.")
-		db.commit()
-		created = db.query(FAQ).count()
-	except json.JSONDecodeError:
-		raise HTTPException(status_code=400, detail="Invalid JSON format.")
-	return {"ok": True, "total_faqs": created}
+    # All rows or none: a bad row must not leave half a file behind.
+    db.add_all(FAQ(**i.model_dump()) for i in items)
+    db.commit()
+    return {"added": len(items)}

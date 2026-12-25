@@ -1,136 +1,96 @@
-# AI Customer Support Bot (Gemini + FastAPI + SQLite + React)
+# AI Customer Support Bot
 
-A full-stack AI-powered customer support chatbot. It answers FAQs, maintains conversational context, and escalates to a human when unsure.
+A support chat that answers from your own FAQs. When it is not sure, it marks the question for a person instead of guessing.
 
-## Tech Stack
-- Backend: FastAPI (Python), SQLite (SQLAlchemy)
-- LLM: Google Gemini (google-genai client), default model: gemini-2.5-flash
-- Frontend: React + Tailwind CSS (Vite + TypeScript)
+![Tests](https://github.com/adityavikramsingh07/chat_bot/actions/workflows/tests.yml/badge.svg)
 
-## System Prompt & Style
-The bot is configured to behave like a friendly human support agent (persona: “Ava”).
+![The chat answering a refund question and marking an unknown question for the team](docs/chat.png)
 
-Prompt highlights:
-- Be warm, empathetic, and concise
-- Use FAQ context and chat history for accurate answers
-- Provide 2–5 bullet points or 1–2 short paragraphs
-- Offer a helpful follow-up question to confirm resolution
-- Only escalate when truly necessary, using: "I'm forwarding this to our human support team."
+## What it does
 
-Greeting handling:
-- Simple greetings ("hi", "hello") get a friendly human-like response.
+- Finds the right FAQ with BM25 search, written from scratch in 70 lines
+- Uses Google Gemini to write a natural reply from those FAQs
+- **Works without any API key:** it then replies with the best matching FAQ
+- Falls back to the FAQ answer if Gemini is down, and never shows errors to customers
+- Remembers the chat after a page refresh
+- Has an admin page to add, upload (JSON or CSV) and delete FAQs
 
-FAQ retrieval:
-- Lightweight keyword scoring returns the most relevant FAQs for context.
+## Run it
 
-## Folder Structure
-```
-ai-customer-support-bot/
-├── backend/
-│   ├── main.py
-│   ├── database.py
-│   ├── models.py
-│   ├── routes/
-│   │   ├── chat.py
-│   │   ├── faqs.py
-│   │   └── sessions.py
-│   ├── utils/
-│   │   ├── gemini_client.py
-│   │   └── faq_retriever.py
-│   ├── requirements.txt
-│   └── .env (create)
-├── frontend/
-│   ├── src/
-│   │   ├── components/
-│   │   │   ├── ChatBox.tsx
-│   │   │   ├── MessageBubble.tsx
-│   │   │   ├── FileUploader.tsx
-│   │   │   └── Header.tsx
-│   │   ├── pages/
-│   │   │   ├── Home.tsx
-│   │   │   └── Admin.tsx
-│   │   ├── api/
-│   │   │   ├── chatApi.ts
-│   │   │   └── faqApi.ts
-│   │   └── App.tsx
-│   ├── package.json
-│   ├── tailwind.config.js
-│   └── tsconfig.json
-└── README.md
-```
+You need Python 3.10+ and Node.js 20+.
 
-## Prerequisites
-- Python 3.10+
-- Node.js 18+
-- A Google Gemini API key (`GEMINI_API_KEY`)
+```bash
+git clone https://github.com/adityavikramsingh07/chat_bot.git
+cd chat_bot
 
-## Backend Setup
-```powershell
-cd backend
+# build the web page
+cd frontend && npm install && npm run build && cd ..
+
+# start the app
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-
-# Create .env (same folder as backend/main.py)
-# .env
-# GEMINI_API_KEY=<your_google_generative_ai_key>
-# DB_URL=sqlite:///./supportbot.db
-
-# Start from project root (ensures package imports work)
-cd ..
-python -m uvicorn backend.main:app --reload
-```
-- API: http://127.0.0.1:8000
-- Docs: http://127.0.0.1:8000/docs
-
-## Frontend Setup
-```powershell
-cd frontend
-npm install
-# Optionally override API base:
-# $env:VITE_API_BASE="http://127.0.0.1:8000/api"
-npm run dev
-```
-- Open: http://127.0.0.1:5173
-
-## Sample Data
-- Upload `backend/sample_faqs.json` on the Admin page or via API to seed FAQs.
-
-## API Examples (PowerShell)
-```powershell
-# Create session
-$session = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/sessions"
-
-# Chat
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/chat" `
- -Body (@{ session_id = $session.id; query = "Say 'pong' only." } | ConvertTo-Json) `
- -ContentType "application/json"
-
-# Upload FAQs (JSON)
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/faqs/upload" `
- -InFile "..\backend\sample_faqs.json" `
- -ContentType "application/json"
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r backend/requirements.txt
+uvicorn backend.main:app
 ```
 
-## Troubleshooting
-- Uvicorn not found: use `python -m uvicorn backend.main:app --reload`
-- Relative import error: run from project root (not inside backend)
-- `GEMINI_API_KEY` not detected:
-  - Ensure `backend/.env` exists and restart the server
-  - Or set in shell: `$env:GEMINI_API_KEY = "<key>"`
-- Model errors (NotFound/Safety):
-  - List available models:
-    ```powershell
-    python -c "from google import genai;import os;c=genai.Client(api_key=os.getenv('GEMINI_API_KEY'));print([m.name for m in c.models.list()])"
-    ```
-  - Set `MODEL_NAME` in `backend/utils/gemini_client.py` to one in your list
-- Frontend 404/CORS:
-  - API base defaults to `http://127.0.0.1:8000/api` (override via `VITE_API_BASE`)
-  - Backend CORS allows all origins
+Open http://127.0.0.1:8000. Seven sample FAQs are loaded on the first run.
 
-## Demo
-- Placeholder: [Add your demo video link here]
+Or with Docker:
 
-## License
-MIT
+```bash
+docker build -t support-bot .
+docker run -p 8000:8000 support-bot
+```
+
+## Settings
+
+Copy `backend/.env.example` to `backend/.env`. Every setting is optional.
+
+| Name | What it does |
+|---|---|
+| `GEMINI_API_KEY` | Turns on Gemini replies. Get a key at https://aistudio.google.com/apikey |
+| `GEMINI_MODEL` | Default: `gemini-2.5-flash` |
+| `ADMIN_TOKEN` | Password for changing FAQs. **Set this before you put the bot online** |
+| `DB_URL` | Default: `sqlite:///./supportbot.db` |
+| `CORS_ORIGINS` | Other websites allowed to call the API, separated by commas |
+
+## How it works
+
+```
+question -> BM25 search over FAQs -> top 4 matches
+                                        |
+                    key set?  -- yes -> Gemini writes a reply from the matches
+                        |                     |  not in the FAQs -> hand over to a person
+                        no                    |  Gemini error    -> use the FAQ answer
+                        |
+                        +-> best FAQ, if at least half of the words match
+                            otherwise hand over to a person
+```
+
+## API
+
+Interactive docs are at `/docs`.
+
+| Method | Path | What it does |
+|---|---|---|
+| POST | `/api/sessions` | Start a chat |
+| GET | `/api/sessions/{id}/messages` | Read a chat |
+| POST | `/api/chat` | Send a message |
+| GET, POST | `/api/faqs` | List or add FAQs |
+| POST | `/api/faqs/upload` | Upload a JSON or CSV file |
+| DELETE | `/api/faqs/{id}` | Delete an FAQ |
+
+## Work on it
+
+```bash
+uvicorn backend.main:app --reload     # terminal 1
+cd frontend && npm run dev            # terminal 2, open http://localhost:5173
+python -m pytest                      # 18 tests, no API key needed
+```
+
+## Limits
+
+- Handing over only marks the message in the database. It does not send an email or open a ticket yet.
+- Chat IDs are simple numbers with no login, so do not collect private details in the chat.
+
+Built with FastAPI, SQLAlchemy, SQLite, Gemini, React, TypeScript and Tailwind CSS.

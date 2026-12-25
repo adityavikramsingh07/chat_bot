@@ -1,65 +1,66 @@
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
-from sqlalchemy.orm import Session as OrmSession
-from ..database import SessionLocal
-from ..models import Session as ChatSession, Message
-from ..utils.faq_retriever import retrieve_faq_context
-from ..utils.gemini_client import generate_response, ESCALATION_PHRASE
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session as Db
 
-router = APIRouter()
+from ..database import get_db
+from ..models import FAQ, Message
+from ..models import Session as ChatSession
+from ..services import assistant, retriever
 
-
-class ChatRequest(BaseModel):
-	session_id: int
-	query: str
+router = APIRouter(tags=["chat"])
 
 
-class ChatResponse(BaseModel):
-	reply: str
-	escalated: bool
+class SessionOut(BaseModel):
+    id: int
 
 
-def get_db():
-	db = SessionLocal()
-	try:
-		yield db
-	finally:
-		db.close()
+class ChatIn(BaseModel):
+    session_id: int
+    query: str = Field(min_length=1, max_length=2000)
 
 
-@router.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest, db: OrmSession = Depends(get_db)):
-	session = db.query(ChatSession).filter(ChatSession.id == req.session_id).first()
-	if not session:
-		raise HTTPException(status_code=404, detail="Session not found")
+class ChatOut(BaseModel):
+    reply: str
+    escalated: bool
 
-	# Save user message
-	user_msg = Message(session_id=session.id, role="user", content=req.query)
-	db.add(user_msg)
-	db.commit()
-	db.refresh(user_msg)
 
-	# Build history
-	history = [
-		{"role": m.role, "content": m.content}
-		for m in db.query(Message).filter(Message.session_id == session.id).order_by(Message.created_at.asc()).all()
-	]
+class MessageOut(BaseModel):
+    role: str
+    content: str
+    escalated: bool
 
-	# Retrieve FAQ context
-	context = retrieve_faq_context(db, req.query)
+    model_config = {"from_attributes": True}
 
-	# LLM response
-	reply = generate_response(context=context, user_query=req.query, history=history)
-	escalated = ESCALATION_PHRASE in reply
 
-	# Save assistant message
-	assistant_msg = Message(
-		session_id=session.id,
-		role="assistant",
-		content=reply,
-		escalated=escalated,
-	)
-	db.add(assistant_msg)
-	db.commit()
+def _session(session_id: int, db: Db) -> ChatSession:
+    session = db.get(ChatSession, session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
+    return session
 
-	return ChatResponse(reply=reply, escalated=escalated)
+
+@router.post("/sessions", response_model=SessionOut, status_code=201)
+def create_session(db: Db = Depends(get_db)):
+    session = ChatSession()
+    db.add(session)
+    db.commit()
+    return SessionOut(id=session.id)
+
+
+@router.get("/sessions/{session_id}/messages", response_model=list[MessageOut])
+def list_messages(session_id: int, db: Db = Depends(get_db)):
+    session = _session(session_id, db)
+    return sorted(session.messages, key=lambda m: m.id)
+
+
+@router.post("/chat", response_model=ChatOut)
+def chat(req: ChatIn, db: Db = Depends(get_db)):
+    session = _session(req.session_id, db)
+    history = [{"role": m.role, "content": m.content} for m in sorted(session.messages, key=lambda m: m.id)]
+    reply = assistant.answer(req.query, retriever.search(db.query(FAQ).all(), req.query), history)
+
+    db.add(Message(session_id=session.id, role="user", content=req.query))
+    db.flush()  # gives the question a lower id than the reply
+    db.add(Message(session_id=session.id, role="assistant", content=reply.text, escalated=reply.escalated))
+    db.commit()
+    return ChatOut(reply=reply.text, escalated=reply.escalated)
